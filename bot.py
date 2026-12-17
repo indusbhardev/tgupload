@@ -5,10 +5,18 @@ import math
 import uuid
 import base64
 import asyncio
+import logging
 import mimetypes
 import urllib.parse
 import imageio_ffmpeg
 import yt_dlp
+
+# Enable logging so Pyrogram/Pyrofork dispatcher errors are always visible in Render Logs
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
+logger = logging.getLogger("bot")
 
 # CRITICAL FIX FOR PYTHON 3.14+:
 # Create and register the event loop BEFORE importing Pyrogram
@@ -45,7 +53,7 @@ FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
 
 ACTIVE_TASKS = set()
 # Stores pending HLS quality selections:
-# {session_id: {"url": str, "chat_id": int, "msg_id": int, "qualities": dict}}
+# {session_id: {"url": str, "chat_id": int, "msg_id": int, "status_msg": Message, "qualities": dict}}
 PENDING_HLS = {}
 
 app = Client(
@@ -54,6 +62,7 @@ app = Client(
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
     in_memory=True,
+    workers=16,
 )
 
 
@@ -266,10 +275,6 @@ async def update_progress_ui(
 
 # ==================== YT-DLP HLS FUNCTIONS ====================
 def extract_hls_formats(url: str) -> tuple[str, list[dict]]:
-    """
-    Fetches available video qualities from a master .m3u8 URL without downloading.
-    Returns (title, sorted_list_of_quality_dicts).
-    """
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
@@ -319,9 +324,6 @@ def download_hls_with_ytdlp(
     task_id: str,
     format_selector: str = "bestvideo+bestaudio/best",
 ) -> str:
-    """
-    Downloads and merges the selected .m3u8 quality into a single .mp4 file.
-    """
     def progress_hook(d):
         if task_id not in ACTIVE_TASKS:
             raise asyncio.CancelledError("HLS download cancelled by user.")
@@ -375,7 +377,6 @@ async def upload_and_finalize(
             f"File size ({readable_size}) exceeds Telegram's 2 GB limit."
         )
 
-    # ---------------- STAGE 2: UPLOAD TO TELEGRAM ----------------
     ul_start = time.time()
     last_edit = {"time": 0.0}
 
@@ -448,7 +449,6 @@ async def upload_and_finalize(
             progress=upload_progress,
         )
 
-    # ---------------- STAGE 3: ATTACH SERVER DIRECT LINK & TELEGRAM LINK ----------------
     bot_me = await client.get_me()
     direct_dl_link, tg_file_link = build_server_links(
         bot_username=bot_me.username,
@@ -476,6 +476,89 @@ async def upload_and_finalize(
 
     await sent_msg.edit_caption(final_caption, reply_markup=buttons)
     await status_msg.delete()
+
+
+async def process_hls_selection(
+    client: Client,
+    status_msg: Message,
+    session: dict,
+    selected_key: str,
+):
+    url = session["url"]
+    chat_id = session["chat_id"]
+    orig_msg_id = session["msg_id"]
+    qualities = session["qualities"]
+
+    if selected_key == "best":
+        format_selector = "bestvideo+bestaudio/best"
+        quality_label = "Best Available"
+    else:
+        q_info = qualities.get(selected_key)
+        if not q_info:
+            try:
+                await status_msg.edit_text("⚠️ **Selected quality not found.** Please send the link again.")
+            except Exception:
+                pass
+            return
+        height = q_info["height"]
+        quality_label = q_info["label"]
+        fmt_id = q_info.get("format_id")
+        if fmt_id:
+            format_selector = f"{fmt_id}+bestaudio/{fmt_id}/bestvideo[height<={height}]+bestaudio/best[height<={height}]/best"
+        else:
+            format_selector = f"bestvideo[height<={height}]+bestaudio/best[height<={height}]/best"
+
+    task_id = f"{chat_id}_{orig_msg_id}"
+    ACTIVE_TASKS.add(task_id)
+    local_filepath = None
+
+    try:
+        await status_msg.edit_text(
+            f"🎬 **Downloading HLS Stream ({quality_label})...**\n\n"
+            f"Merging video & audio segments into **MP4** using `yt-dlp` + `ffmpeg`...\n"
+            f"*(This may take a minute depending on video length)*",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Cancel Transfer", callback_data=f"cancel_{task_id}")]]
+            ),
+        )
+
+        output_template = os.path.join(DOWNLOAD_DIR, f"{task_id}_%(title)s.%(ext)s")
+        local_filepath = await loop.run_in_executor(
+            None, download_hls_with_ytdlp, url, output_template, task_id, format_selector
+        )
+        filename = os.path.basename(local_filepath).replace(f"{task_id}_", "", 1)
+        if not filename.lower().endswith(".mp4"):
+            filename = f"{os.path.splitext(filename)[0]}.mp4"
+        format_label, ext = detect_format_info(filename, "video/mp4")
+
+        await upload_and_finalize(
+            client=client,
+            status_msg=status_msg,
+            reply_to_chat_id=chat_id,
+            reply_to_msg_id=orig_msg_id,
+            local_filepath=local_filepath,
+            filename=filename,
+            format_label=f"{format_label} [{quality_label}]",
+            ext=ext,
+            task_id=task_id,
+        )
+
+    except Exception as e:
+        logger.exception("Error processing HLS selection")
+        err_text = (
+            f"❌ **HLS Download / Upload Error**\n\n"
+            f"🔸 **Quality:** `{quality_label}`\n"
+            f"🔸 **Error Type:** `{type(e).__name__}`\n"
+            f"🔸 **Error Details:** `{str(e)}`"
+        )
+        try:
+            await status_msg.edit_text(err_text, disable_web_page_preview=True)
+        except Exception:
+            await client.send_message(chat_id, err_text, disable_web_page_preview=True)
+    finally:
+        ACTIVE_TASKS.discard(task_id)
+        if local_filepath and os.path.exists(local_filepath):
+            os.remove(local_filepath)
 
 
 # ==================== BOT HANDLERS ====================
@@ -515,126 +598,82 @@ async def start_handler(client: Client, message: Message):
         )
 
 
-@app.on_callback_query(filters.regex(r"^cancel_"))
-async def cancel_callback(client: Client, query: CallbackQuery):
-    try:
-        await query.answer("Cancelling...", show_alert=False)
-    except Exception:
-        pass
+# SINGLE UNFILTERED CALLBACK HANDLER (prevents regex filter drops)
+@app.on_callback_query()
+async def universal_callback_handler(client: Client, query: CallbackQuery):
+    raw_data = query.data
+    data = (
+        raw_data.decode("utf-8", errors="ignore")
+        if isinstance(raw_data, bytes)
+        else str(raw_data or "")
+    )
+    logger.info(
+        "Callback clicked: data=%s user=%s",
+        data,
+        getattr(query.from_user, "id", None),
+    )
 
-    task_id = query.data.split("_", 1)[1]
-    if task_id in ACTIVE_TASKS:
-        ACTIVE_TASKS.discard(task_id)
-    elif task_id in PENDING_HLS:
-        PENDING_HLS.pop(task_id, None)
+    if data == "noop":
         try:
-            await query.message.edit_text("❌ **Quality selection cancelled.**")
-        except Exception:
-            pass
-
-
-@app.on_callback_query(filters.regex(r"^noop$"))
-async def noop_callback(client: Client, query: CallbackQuery):
-    try:
-        await query.answer("Processing...", show_alert=False)
-    except Exception:
-        pass
-
-
-@app.on_callback_query(filters.regex(r"^hlsq_"))
-async def hls_quality_callback(client: Client, query: CallbackQuery):
-    # Answer Telegram IMMEDIATELY so the "bot is not responding" alert never triggers
-    try:
-        await query.answer("Processing your selection...", show_alert=False)
-    except Exception:
-        pass
-
-    parts = query.data.split("_", 2)
-    if len(parts) != 3:
-        return
-
-    _, session_id, selected_key = parts
-    session = PENDING_HLS.pop(session_id, None)
-    if not session:
-        try:
-            await query.message.edit_text(
-                "⚠️ **This quality menu expired (bot may have restarted).**\nPlease send the `.m3u8` link again."
-            )
+            await query.answer("Processing...", show_alert=False)
         except Exception:
             pass
         return
 
-    url = session["url"]
-    chat_id = session["chat_id"]
-    orig_msg_id = session["msg_id"]
-    qualities = session["qualities"]
+    if data.startswith("cancel_"):
+        try:
+            await query.answer("Cancelling...", show_alert=False)
+        except Exception:
+            pass
 
-    if selected_key == "best":
-        format_selector = "bestvideo+bestaudio/best"
-        quality_label = "Best Available"
-    else:
-        q_info = qualities.get(selected_key)
-        if not q_info:
-            try:
-                await query.message.edit_text("⚠️ **Selected quality not found.** Please send the link again.")
-            except Exception:
-                pass
+        task_id = data.split("_", 1)[1]
+        if task_id in ACTIVE_TASKS:
+            ACTIVE_TASKS.discard(task_id)
+        elif task_id in PENDING_HLS:
+            session = PENDING_HLS.pop(task_id, None)
+            target_msg = query.message or (session.get("status_msg") if session else None)
+            if target_msg:
+                try:
+                    await target_msg.edit_text("❌ **Quality selection cancelled.**")
+                except Exception:
+                    pass
+        return
+
+    if data.startswith("hlsq_"):
+        try:
+            await query.answer("Starting download...", show_alert=False)
+        except Exception as e:
+            logger.warning("query.answer failed: %s", e)
+
+        parts = data.split("_", 2)
+        if len(parts) != 3:
             return
-        height = q_info["height"]
-        quality_label = q_info["label"]
-        format_selector = f"bestvideo[height={height}]+bestaudio/best[height={height}]/best"
 
-    task_id = f"{chat_id}_{orig_msg_id}"
-    ACTIVE_TASKS.add(task_id)
-    local_filepath = None
-    status_msg = query.message
+        _, session_id, selected_key = parts
+        session = PENDING_HLS.pop(session_id, None)
+        if not session:
+            if query.message:
+                try:
+                    await query.message.edit_text(
+                        "⚠️ **This quality menu expired (bot may have restarted).**\n"
+                        "Please send the `.m3u8` link again."
+                    )
+                except Exception:
+                    pass
+            return
 
+        status_msg = query.message or session["status_msg"]
+        # Launch in background so the callback dispatcher worker returns immediately
+        asyncio.create_task(
+            process_hls_selection(client, status_msg, session, selected_key)
+        )
+        return
+
+    # Catch-all acknowledge so any unknown button stops spinning
     try:
-        await status_msg.edit_text(
-            f"🎬 **Downloading HLS Stream ({quality_label})...**\n\n"
-            f"Merging video & audio segments into **MP4** using `yt-dlp` + `ffmpeg`...\n"
-            f"*(This may take a minute depending on video length)*",
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("❌ Cancel Transfer", callback_data=f"cancel_{task_id}")]]
-            ),
-        )
-
-        output_template = os.path.join(DOWNLOAD_DIR, f"{task_id}_%(title)s.%(ext)s")
-        local_filepath = await loop.run_in_executor(
-            None, download_hls_with_ytdlp, url, output_template, task_id, format_selector
-        )
-        filename = os.path.basename(local_filepath).replace(f"{task_id}_", "", 1)
-        if not filename.lower().endswith(".mp4"):
-            filename = f"{os.path.splitext(filename)[0]}.mp4"
-        format_label, ext = detect_format_info(filename, "video/mp4")
-
-        await upload_and_finalize(
-            client=client,
-            status_msg=status_msg,
-            reply_to_chat_id=chat_id,
-            reply_to_msg_id=orig_msg_id,
-            local_filepath=local_filepath,
-            filename=filename,
-            format_label=f"{format_label} [{quality_label}]",
-            ext=ext,
-            task_id=task_id,
-        )
-
-    except Exception as e:
-        err_text = (
-            f"❌ **HLS Download / Upload Error**\n\n"
-            f"🔸 **Quality:** `{quality_label}`\n"
-            f"🔸 **Error Type:** `{type(e).__name__}`\n"
-            f"🔸 **Error Details:** `{str(e)}`"
-        )
-        try:
-            await status_msg.edit_text(err_text, disable_web_page_preview=True)
-        except Exception:
-            await client.send_message(chat_id, err_text, disable_web_page_preview=True)
-    finally:
-        ACTIVE_TASKS.discard(task_id)
-        if local_filepath and os.path.exists(local_filepath):
-            os.remove(local_filepath)
+        await query.answer()
+    except Exception:
+        pass
 
 
 # ==================== HANDLER 1: LOCAL FILES UPLOADED TO BOT ====================
@@ -722,10 +761,6 @@ async def local_file_handler(client: Client, message: Message):
 
 # ==================== HANDLER 2: DIRECT DOWNLOADABLE URLS & HLS (.m3u8) ====================
 async def handle_hls_link_with_quality_menu(status_msg: Message, message: Message, url: str):
-    """
-    Inspects an HLS link. If multiple qualities exist, displays selection buttons.
-    Otherwise downloads immediately.
-    """
     await status_msg.edit_text("🔍 **Inspecting available video qualities in `.m3u8` stream...**")
     title, qualities = await loop.run_in_executor(None, extract_hls_formats, url)
 
@@ -762,6 +797,7 @@ async def handle_hls_link_with_quality_menu(status_msg: Message, message: Messag
             "url": url,
             "chat_id": message.chat.id,
             "msg_id": message.id,
+            "status_msg": status_msg,
             "qualities": q_map,
         }
 
@@ -899,6 +935,7 @@ async def url_upload_handler(client: Client, message: Message):
         )
 
     except Exception as e:
+        logger.exception("Error in url_upload_handler")
         err_text = (
             f"❌ **Download / Upload Error**\n\n"
             f"🔸 **Error Type:** `{type(e).__name__}`\n"
@@ -975,11 +1012,11 @@ async def main():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    print(f"Web & Direct-Stream server listening on port {PORT}")
+    logger.info("Web & Direct-Stream server listening on port %s", PORT)
 
     await app.start()
     me = await app.get_me()
-    print(f"Bot @{me.username} started successfully!")
+    logger.info("Bot @%s started successfully!", me.username)
     await idle()
     await app.stop()
 
