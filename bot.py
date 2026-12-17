@@ -44,7 +44,8 @@ os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
 
 ACTIVE_TASKS = set()
-# Stores pending HLS quality selections: {session_id: {"url": str, "chat_id": int, "msg_id": int, "qualities": dict}}
+# Stores pending HLS quality selections:
+# {session_id: {"url": str, "chat_id": int, "msg_id": int, "qualities": dict}}
 PENDING_HLS = {}
 
 app = Client(
@@ -294,7 +295,6 @@ def extract_hls_formats(url: str) -> tuple[str, list[dict]]:
             if not height or vcodec == "none":
                 continue
 
-            # Keep the highest bitrate/tbr variant for each resolution
             tbr = f.get("tbr") or 0
             existing = best_by_height.get(height)
             if not existing or tbr > (existing.get("tbr") or 0):
@@ -517,34 +517,51 @@ async def start_handler(client: Client, message: Message):
 
 @app.on_callback_query(filters.regex(r"^cancel_"))
 async def cancel_callback(client: Client, query: CallbackQuery):
+    try:
+        await query.answer("Cancelling...", show_alert=False)
+    except Exception:
+        pass
+
     task_id = query.data.split("_", 1)[1]
     if task_id in ACTIVE_TASKS:
         ACTIVE_TASKS.discard(task_id)
-        await query.answer("Cancelling transfer...", show_alert=False)
     elif task_id in PENDING_HLS:
         PENDING_HLS.pop(task_id, None)
-        await query.message.edit_text("❌ **Quality selection cancelled.**")
-        await query.answer("Cancelled.", show_alert=False)
-    else:
-        await query.answer("Transfer is no longer active.", show_alert=False)
+        try:
+            await query.message.edit_text("❌ **Quality selection cancelled.**")
+        except Exception:
+            pass
 
 
 @app.on_callback_query(filters.regex(r"^noop$"))
 async def noop_callback(client: Client, query: CallbackQuery):
-    await query.answer("Processing...", show_alert=False)
+    try:
+        await query.answer("Processing...", show_alert=False)
+    except Exception:
+        pass
 
 
 @app.on_callback_query(filters.regex(r"^hlsq_"))
 async def hls_quality_callback(client: Client, query: CallbackQuery):
+    # Answer Telegram IMMEDIATELY so the "bot is not responding" alert never triggers
+    try:
+        await query.answer("Processing your selection...", show_alert=False)
+    except Exception:
+        pass
+
     parts = query.data.split("_", 2)
     if len(parts) != 3:
-        await query.answer("Invalid selection.", show_alert=True)
         return
 
     _, session_id, selected_key = parts
     session = PENDING_HLS.pop(session_id, None)
     if not session:
-        await query.answer("This quality menu has expired. Please send the link again.", show_alert=True)
+        try:
+            await query.message.edit_text(
+                "⚠️ **This quality menu expired (bot may have restarted).**\nPlease send the `.m3u8` link again."
+            )
+        except Exception:
+            pass
         return
 
     url = session["url"]
@@ -558,7 +575,10 @@ async def hls_quality_callback(client: Client, query: CallbackQuery):
     else:
         q_info = qualities.get(selected_key)
         if not q_info:
-            await query.answer("Selected quality not found.", show_alert=True)
+            try:
+                await query.message.edit_text("⚠️ **Selected quality not found.** Please send the link again.")
+            except Exception:
+                pass
             return
         height = q_info["height"]
         quality_label = q_info["label"]
@@ -568,8 +588,6 @@ async def hls_quality_callback(client: Client, query: CallbackQuery):
     ACTIVE_TASKS.add(task_id)
     local_filepath = None
     status_msg = query.message
-
-    await query.answer(f"Starting download: {quality_label}", show_alert=False)
 
     try:
         await status_msg.edit_text(
@@ -788,7 +806,6 @@ async def url_upload_handler(client: Client, message: Message):
             if showed_menu:
                 return
 
-            # Single-quality HLS fallback: download directly
             ACTIVE_TASKS.add(task_id)
             await status_msg.edit_text(
                 "🎬 **HLS Stream (`.m3u8`) detected!**\n\n"
