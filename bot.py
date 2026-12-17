@@ -6,6 +6,8 @@ import base64
 import asyncio
 import mimetypes
 import urllib.parse
+import imageio_ffmpeg
+import yt_dlp
 
 # CRITICAL FIX FOR PYTHON 3.14+:
 # Create and register the event loop BEFORE importing Pyrogram
@@ -29,7 +31,6 @@ API_HASH = os.environ.get("API_HASH", "").strip()
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 PORT = int(os.environ.get("PORT", "8080"))
 
-# Render automatically populates RENDER_EXTERNAL_URL on Web Services
 RENDER_EXTERNAL_URL = (
     os.environ.get("BASE_URL")
     or os.environ.get("RENDER_EXTERNAL_URL")
@@ -39,6 +40,7 @@ DETECTED_BASE_URL = ""
 
 DOWNLOAD_DIR = "./downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
 
 ACTIVE_TASKS = set()
 
@@ -113,10 +115,18 @@ def detect_format_info(filename: str, content_type_header: str) -> tuple[str, st
     return f"{ext_label} ({mime_type})", ext
 
 
+def is_hls_url(url: str, content_type: str = "") -> bool:
+    parsed_path = urllib.parse.urlparse(url).path.lower()
+    ct = content_type.lower()
+    return (
+        parsed_path.endswith(".m3u8")
+        or ".m3u8" in url.lower()
+        or "mpegurl" in ct
+        or "vnd.apple.mpegurl" in ct
+    )
+
+
 def extract_telegram_media_details(message: Message) -> tuple[str, str, int, str]:
-    """
-    Extracts (filename, format_label, file_size, mime_type) from any Telegram media message.
-    """
     media = (
         message.document
         or message.video
@@ -170,9 +180,6 @@ def decode_file_payload(payload: str) -> tuple[int, int]:
 
 
 def build_server_links(bot_username: str, chat_id: int, message_id: int, filename: str) -> tuple[str, str]:
-    """
-    Returns (direct_dl_link, tg_file_link) pointing to this Render server and Telegram bot.
-    """
     payload = encode_file_payload(chat_id, message_id)
     tg_file_link = f"https://t.me/{bot_username}?start=f_{payload}"
 
@@ -208,7 +215,7 @@ async def update_progress_ui(
     percentage = (current * 100 / total) if total > 0 else 0
     eta = ((total - current) / speed) if (total > 0 and speed > 0) else 0
 
-    filled = int(percentage // 10)
+    filled = int(min(percentage, 100) // 10)
     bar = "█" * filled + "░" * (10 - filled)
 
     text = (
@@ -245,6 +252,46 @@ async def update_progress_ui(
         pass
 
 
+def download_hls_with_ytdlp(url: str, output_template: str, task_id: str) -> str:
+    """
+    Runs synchronously inside a background executor thread to download and merge
+    .m3u8 HLS segments into a single .mp4 file using yt-dlp + ffmpeg.
+    """
+    def progress_hook(d):
+        if task_id not in ACTIVE_TASKS:
+            raise asyncio.CancelledError("HLS download cancelled by user.")
+
+    ydl_opts = {
+        "outtmpl": output_template,
+        "format": "bestvideo+bestaudio/best",
+        "merge_output_format": "mp4",
+        "ffmpeg_location": FFMPEG_PATH,
+        "concurrent_fragment_downloads": 4,
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "progress_hooks": [progress_hook],
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            )
+        },
+    }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        downloaded_path = ydl.prepare_filename(info)
+
+        # yt-dlp merges into .mp4 even if original extension was .ts or .m3u8
+        base, _ = os.path.splitext(downloaded_path)
+        mp4_path = f"{base}.mp4"
+        if os.path.exists(mp4_path):
+            return mp4_path
+        return downloaded_path
+
+
 # ==================== BOT HANDLERS ====================
 @app.on_message(filters.command("start"))
 async def start_handler(client: Client, message: Message):
@@ -271,7 +318,8 @@ async def start_handler(client: Client, message: Message):
             "👋 **Welcome to the File & Direct Link Uploader Bot!**\n\n"
             "**How to use me:**\n"
             "1️⃣ **Send a Direct Download Link** (`http://` or `https://`) — I will download and upload it to Telegram with live progress and generate your Server Direct Download Link.\n"
-            "2️⃣ **Upload any Local File** (Document, ZIP, RAR, Video, Audio, Photo, APK, etc.) — I will generate its **Server Direct Download Link**, **Telegram File Link**, **Format Type**, and **File Size**!"
+            "2️⃣ **Send a `.m3u8` HLS Video Stream** — I will download all video segments, merge them into `.mp4`, and upload the full video!\n"
+            "3️⃣ **Upload any Local File** — I will generate its **Server Direct Download Link**, **Telegram File Link**, **Format Type**, and **File Size**!"
         )
     except Exception as e:
         await message.reply_text(
@@ -379,7 +427,7 @@ async def local_file_handler(client: Client, message: Message):
             )
 
 
-# ==================== HANDLER 2: DIRECT DOWNLOADABLE URLS ====================
+# ==================== HANDLER 2: DIRECT DOWNLOADABLE URLS & HLS (.m3u8) ====================
 @app.on_message(filters.text & filters.regex(r"https?://[^\s]+"))
 async def url_upload_handler(client: Client, message: Message):
     url_match = re.search(r"https?://[^\s]+", message.text)
@@ -406,55 +454,98 @@ async def url_upload_handler(client: Client, message: Message):
         )
         return
 
-    # ---------------- STAGE 1: DOWNLOAD FROM DIRECT LINK ----------------
+    # ---------------- STAGE 1: DOWNLOAD (HLS .m3u8 OR DIRECT FILE) ----------------
     try:
-        timeout = ClientTimeout(total=3600, connect=30)
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
+        if is_hls_url(url):
+            await status_msg.edit_text(
+                "🎬 **HLS Stream (`.m3u8`) detected!**\n\n"
+                "Downloading video segments and merging into **MP4** using `yt-dlp` + `ffmpeg`...\n"
+                "*(This may take a minute depending on video length)*",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("❌ Cancel Transfer", callback_data=f"cancel_{task_id}")]]
+                ),
             )
-        }
-        async with ClientSession(timeout=timeout, headers=headers) as session:
-            async with session.get(url, allow_redirects=True) as response:
-                if response.status >= 400:
-                    raise RuntimeError(f"HTTP {response.status} - {response.reason}")
+            output_template = os.path.join(DOWNLOAD_DIR, f"{task_id}_%(title)s.%(ext)s")
+            local_filepath = await loop.run_in_executor(
+                None, download_hls_with_ytdlp, url, output_template, task_id
+            )
+            filename = os.path.basename(local_filepath).replace(f"{task_id}_", "", 1)
+            if not filename.lower().endswith(".mp4"):
+                filename = f"{os.path.splitext(filename)[0]}.mp4"
+            format_label, ext = detect_format_info(filename, "video/mp4")
+            actual_size = os.path.getsize(local_filepath)
+            readable_size = human_readable_size(actual_size)
 
-                filename = extract_filename(str(response.url), response.headers)
-                content_type = response.headers.get("Content-Type", "")
-                format_label, ext = detect_format_info(filename, content_type)
-                total_size = int(response.headers.get("Content-Length", 0))
+            if actual_size > 2000 * 1024 * 1024:
+                raise ValueError(
+                    f"Merged video size ({readable_size}) exceeds Telegram's 2 GB limit."
+                )
 
-                if total_size > 2000 * 1024 * 1024:
-                    raise ValueError(
-                        f"File size ({human_readable_size(total_size)}) exceeds Telegram's 2 GB limit."
-                    )
+        else:
+            timeout = ClientTimeout(total=3600, connect=30)
+            headers = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0.0.0 Safari/537.36"
+                )
+            }
+            async with ClientSession(timeout=timeout, headers=headers) as session:
+                async with session.get(url, allow_redirects=True) as response:
+                    if response.status >= 400:
+                        raise RuntimeError(f"HTTP {response.status} - {response.reason}")
 
-                local_filepath = os.path.join(DOWNLOAD_DIR, f"{task_id}_{filename}")
-                downloaded = 0
-                dl_start = time.time()
-                last_edit = {"time": 0.0}
-
-                with open(local_filepath, "wb") as f:
-                    async for chunk in response.content.iter_chunked(512 * 1024):
-                        if task_id not in ACTIVE_TASKS:
-                            raise asyncio.CancelledError("Download cancelled by user.")
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        await update_progress_ui(
-                            status_msg=status_msg,
-                            stage="⬇️ Downloading from Link",
-                            current=downloaded,
-                            total=total_size,
-                            start_time=dl_start,
-                            last_edit=last_edit,
-                            task_id=task_id,
-                            filename=filename,
+                    content_type = response.headers.get("Content-Type", "")
+                    if is_hls_url(str(response.url), content_type):
+                        await status_msg.edit_text(
+                            "🎬 **HLS Stream detected from headers!**\n"
+                            "Switching to `yt-dlp` + `ffmpeg` to download full video...",
+                            reply_markup=InlineKeyboardMarkup(
+                                [[InlineKeyboardButton("❌ Cancel Transfer", callback_data=f"cancel_{task_id}")]]
+                            ),
                         )
+                        output_template = os.path.join(DOWNLOAD_DIR, f"{task_id}_%(title)s.%(ext)s")
+                        local_filepath = await loop.run_in_executor(
+                            None, download_hls_with_ytdlp, str(response.url), output_template, task_id
+                        )
+                        filename = os.path.basename(local_filepath).replace(f"{task_id}_", "", 1)
+                        format_label, ext = detect_format_info(filename, "video/mp4")
+                        actual_size = os.path.getsize(local_filepath)
+                        readable_size = human_readable_size(actual_size)
+                    else:
+                        filename = extract_filename(str(response.url), response.headers)
+                        format_label, ext = detect_format_info(filename, content_type)
+                        total_size = int(response.headers.get("Content-Length", 0))
 
-        actual_size = os.path.getsize(local_filepath)
-        readable_size = human_readable_size(actual_size)
+                        if total_size > 2000 * 1024 * 1024:
+                            raise ValueError(
+                                f"File size ({human_readable_size(total_size)}) exceeds Telegram's 2 GB limit."
+                            )
+
+                        local_filepath = os.path.join(DOWNLOAD_DIR, f"{task_id}_{filename}")
+                        downloaded = 0
+                        dl_start = time.time()
+                        last_edit = {"time": 0.0}
+
+                        with open(local_filepath, "wb") as f:
+                            async for chunk in response.content.iter_chunked(512 * 1024):
+                                if task_id not in ACTIVE_TASKS:
+                                    raise asyncio.CancelledError("Download cancelled by user.")
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                await update_progress_ui(
+                                    status_msg=status_msg,
+                                    stage="⬇️ Downloading from Link",
+                                    current=downloaded,
+                                    total=total_size,
+                                    start_time=dl_start,
+                                    last_edit=last_edit,
+                                    task_id=task_id,
+                                    filename=filename,
+                                )
+
+                        actual_size = os.path.getsize(local_filepath)
+                        readable_size = human_readable_size(actual_size)
 
     except Exception as e:
         ACTIVE_TASKS.discard(task_id)
@@ -618,10 +709,6 @@ async def health_check(request: web.Request):
 
 
 async def stream_telegram_file(request: web.Request):
-    """
-    Streams any Telegram file uploaded to the bot directly to a web browser.
-    URL pattern: /dl/{payload}/{filename}
-    """
     payload = request.match_info.get("payload", "")
     try:
         chat_id, msg_id = decode_file_payload(payload)
