@@ -2,6 +2,7 @@ import os
 import re
 import time
 import math
+import uuid
 import base64
 import asyncio
 import mimetypes
@@ -43,6 +44,8 @@ os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
 
 ACTIVE_TASKS = set()
+# Stores pending HLS quality selections: {session_id: {"url": str, "chat_id": int, "msg_id": int, "qualities": dict}}
+PENDING_HLS = {}
 
 app = Client(
     "url_uploader_bot",
@@ -124,6 +127,14 @@ def is_hls_url(url: str, content_type: str = "") -> bool:
         or "mpegurl" in ct
         or "vnd.apple.mpegurl" in ct
     )
+
+
+def format_resolution_label(height: int) -> str:
+    if height >= 2160:
+        return f"4K ({height}p)"
+    if height >= 1440:
+        return f"2K ({height}p)"
+    return f"{height}p"
 
 
 def extract_telegram_media_details(message: Message) -> tuple[str, str, int, str]:
@@ -252,10 +263,64 @@ async def update_progress_ui(
         pass
 
 
-def download_hls_with_ytdlp(url: str, output_template: str, task_id: str) -> str:
+# ==================== YT-DLP HLS FUNCTIONS ====================
+def extract_hls_formats(url: str) -> tuple[str, list[dict]]:
     """
-    Runs synchronously inside a background executor thread to download and merge
-    .m3u8 HLS segments into a single .mp4 file using yt-dlp + ffmpeg.
+    Fetches available video qualities from a master .m3u8 URL without downloading.
+    Returns (title, sorted_list_of_quality_dicts).
+    """
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            )
+        },
+    }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+        title = info.get("title") or "hls_video"
+        formats = info.get("formats") or []
+
+        best_by_height = {}
+        for f in formats:
+            height = f.get("height")
+            vcodec = f.get("vcodec")
+            if not height or vcodec == "none":
+                continue
+
+            # Keep the highest bitrate/tbr variant for each resolution
+            tbr = f.get("tbr") or 0
+            existing = best_by_height.get(height)
+            if not existing or tbr > (existing.get("tbr") or 0):
+                best_by_height[height] = {
+                    "height": height,
+                    "label": format_resolution_label(height),
+                    "format_id": f.get("format_id"),
+                    "tbr": tbr,
+                }
+
+        sorted_qualities = sorted(
+            best_by_height.values(),
+            key=lambda x: x["height"],
+            reverse=True,
+        )
+        return title, sorted_qualities
+
+
+def download_hls_with_ytdlp(
+    url: str,
+    output_template: str,
+    task_id: str,
+    format_selector: str = "bestvideo+bestaudio/best",
+) -> str:
+    """
+    Downloads and merges the selected .m3u8 quality into a single .mp4 file.
     """
     def progress_hook(d):
         if task_id not in ACTIVE_TASKS:
@@ -263,7 +328,7 @@ def download_hls_with_ytdlp(url: str, output_template: str, task_id: str) -> str
 
     ydl_opts = {
         "outtmpl": output_template,
-        "format": "bestvideo+bestaudio/best",
+        "format": format_selector,
         "merge_output_format": "mp4",
         "ffmpeg_location": FFMPEG_PATH,
         "concurrent_fragment_downloads": 4,
@@ -284,12 +349,133 @@ def download_hls_with_ytdlp(url: str, output_template: str, task_id: str) -> str
         info = ydl.extract_info(url, download=True)
         downloaded_path = ydl.prepare_filename(info)
 
-        # yt-dlp merges into .mp4 even if original extension was .ts or .m3u8
         base, _ = os.path.splitext(downloaded_path)
         mp4_path = f"{base}.mp4"
         if os.path.exists(mp4_path):
             return mp4_path
         return downloaded_path
+
+
+async def upload_and_finalize(
+    client: Client,
+    status_msg: Message,
+    reply_to_chat_id: int,
+    reply_to_msg_id: int,
+    local_filepath: str,
+    filename: str,
+    format_label: str,
+    ext: str,
+    task_id: str,
+):
+    actual_size = os.path.getsize(local_filepath)
+    readable_size = human_readable_size(actual_size)
+
+    if actual_size > 2000 * 1024 * 1024:
+        raise ValueError(
+            f"File size ({readable_size}) exceeds Telegram's 2 GB limit."
+        )
+
+    # ---------------- STAGE 2: UPLOAD TO TELEGRAM ----------------
+    ul_start = time.time()
+    last_edit = {"time": 0.0}
+
+    async def upload_progress(current: int, total: int):
+        await update_progress_ui(
+            status_msg=status_msg,
+            stage="⬆️ Uploading to Telegram",
+            current=current,
+            total=total,
+            start_time=ul_start,
+            last_edit=last_edit,
+            task_id=task_id,
+            filename=filename,
+        )
+
+    initial_caption = (
+        f"📄 **Title:** `{filename}`\n"
+        f"🗂 **Format Type:** `{format_label}`\n"
+        f"📦 **File Size:** `{readable_size}`\n"
+        f"⏳ **Generating Server Direct Download Link...**"
+    )
+
+    sent_msg = None
+    try:
+        if ext in ("jpg", "jpeg", "png", "webp") and actual_size <= 10 * 1024 * 1024:
+            sent_msg = await client.send_photo(
+                chat_id=reply_to_chat_id,
+                photo=local_filepath,
+                caption=initial_caption,
+                reply_to_message_id=reply_to_msg_id,
+                progress=upload_progress,
+            )
+        elif ext in ("mp4", "mkv", "mov", "webm"):
+            sent_msg = await client.send_video(
+                chat_id=reply_to_chat_id,
+                video=local_filepath,
+                caption=initial_caption,
+                file_name=filename,
+                supports_streaming=True,
+                reply_to_message_id=reply_to_msg_id,
+                progress=upload_progress,
+            )
+        elif ext in ("mp3", "m4a", "flac", "wav", "ogg", "aac"):
+            sent_msg = await client.send_audio(
+                chat_id=reply_to_chat_id,
+                audio=local_filepath,
+                caption=initial_caption,
+                file_name=filename,
+                reply_to_message_id=reply_to_msg_id,
+                progress=upload_progress,
+            )
+        else:
+            sent_msg = await client.send_document(
+                chat_id=reply_to_chat_id,
+                document=local_filepath,
+                caption=initial_caption,
+                file_name=filename,
+                force_document=True,
+                reply_to_message_id=reply_to_msg_id,
+                progress=upload_progress,
+            )
+    except RPCError:
+        sent_msg = await client.send_document(
+            chat_id=reply_to_chat_id,
+            document=local_filepath,
+            caption=initial_caption,
+            file_name=filename,
+            force_document=True,
+            reply_to_message_id=reply_to_msg_id,
+            progress=upload_progress,
+        )
+
+    # ---------------- STAGE 3: ATTACH SERVER DIRECT LINK & TELEGRAM LINK ----------------
+    bot_me = await client.get_me()
+    direct_dl_link, tg_file_link = build_server_links(
+        bot_username=bot_me.username,
+        chat_id=sent_msg.chat.id,
+        message_id=sent_msg.id,
+        filename=filename,
+    )
+
+    final_caption = (
+        f"📄 **Title:** `{filename}`\n"
+        f"🗂 **Format Type:** `{format_label}`\n"
+        f"📦 **File Size:** `{readable_size}`\n"
+        f"🌐 **Direct Download Link:** [Download File]({direct_dl_link})\n"
+        f"✈️ **Telegram File Link:** [Get File in Telegram]({tg_file_link})"
+    )
+
+    buttons = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🌐 Direct Download Link", url=direct_dl_link),
+                InlineKeyboardButton("✈️ Telegram File Link", url=tg_file_link),
+            ]
+        ]
+    )
+
+    await sent_msg.edit_caption(final_caption, reply_markup=buttons)
+    await status_msg.delete()
 
 
 # ==================== BOT HANDLERS ====================
@@ -318,7 +504,7 @@ async def start_handler(client: Client, message: Message):
             "👋 **Welcome to the File & Direct Link Uploader Bot!**\n\n"
             "**How to use me:**\n"
             "1️⃣ **Send a Direct Download Link** (`http://` or `https://`) — I will download and upload it to Telegram with live progress and generate your Server Direct Download Link.\n"
-            "2️⃣ **Send a `.m3u8` HLS Video Stream** — I will download all video segments, merge them into `.mp4`, and upload the full video!\n"
+            "2️⃣ **Send a `.m3u8` HLS Video Stream** — If multiple qualities (4K, 2K, 1080p, 720p, 480p, 360p, etc.) exist, I will show **quality choice buttons** so you can pick your preferred resolution!\n"
             "3️⃣ **Upload any Local File** — I will generate its **Server Direct Download Link**, **Telegram File Link**, **Format Type**, and **File Size**!"
         )
     except Exception as e:
@@ -335,6 +521,10 @@ async def cancel_callback(client: Client, query: CallbackQuery):
     if task_id in ACTIVE_TASKS:
         ACTIVE_TASKS.discard(task_id)
         await query.answer("Cancelling transfer...", show_alert=False)
+    elif task_id in PENDING_HLS:
+        PENDING_HLS.pop(task_id, None)
+        await query.message.edit_text("❌ **Quality selection cancelled.**")
+        await query.answer("Cancelled.", show_alert=False)
     else:
         await query.answer("Transfer is no longer active.", show_alert=False)
 
@@ -342,6 +532,91 @@ async def cancel_callback(client: Client, query: CallbackQuery):
 @app.on_callback_query(filters.regex(r"^noop$"))
 async def noop_callback(client: Client, query: CallbackQuery):
     await query.answer("Processing...", show_alert=False)
+
+
+@app.on_callback_query(filters.regex(r"^hlsq_"))
+async def hls_quality_callback(client: Client, query: CallbackQuery):
+    parts = query.data.split("_", 2)
+    if len(parts) != 3:
+        await query.answer("Invalid selection.", show_alert=True)
+        return
+
+    _, session_id, selected_key = parts
+    session = PENDING_HLS.pop(session_id, None)
+    if not session:
+        await query.answer("This quality menu has expired. Please send the link again.", show_alert=True)
+        return
+
+    url = session["url"]
+    chat_id = session["chat_id"]
+    orig_msg_id = session["msg_id"]
+    qualities = session["qualities"]
+
+    if selected_key == "best":
+        format_selector = "bestvideo+bestaudio/best"
+        quality_label = "Best Available"
+    else:
+        q_info = qualities.get(selected_key)
+        if not q_info:
+            await query.answer("Selected quality not found.", show_alert=True)
+            return
+        height = q_info["height"]
+        quality_label = q_info["label"]
+        format_selector = f"bestvideo[height={height}]+bestaudio/best[height={height}]/best"
+
+    task_id = f"{chat_id}_{orig_msg_id}"
+    ACTIVE_TASKS.add(task_id)
+    local_filepath = None
+    status_msg = query.message
+
+    await query.answer(f"Starting download: {quality_label}", show_alert=False)
+
+    try:
+        await status_msg.edit_text(
+            f"🎬 **Downloading HLS Stream ({quality_label})...**\n\n"
+            f"Merging video & audio segments into **MP4** using `yt-dlp` + `ffmpeg`...\n"
+            f"*(This may take a minute depending on video length)*",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Cancel Transfer", callback_data=f"cancel_{task_id}")]]
+            ),
+        )
+
+        output_template = os.path.join(DOWNLOAD_DIR, f"{task_id}_%(title)s.%(ext)s")
+        local_filepath = await loop.run_in_executor(
+            None, download_hls_with_ytdlp, url, output_template, task_id, format_selector
+        )
+        filename = os.path.basename(local_filepath).replace(f"{task_id}_", "", 1)
+        if not filename.lower().endswith(".mp4"):
+            filename = f"{os.path.splitext(filename)[0]}.mp4"
+        format_label, ext = detect_format_info(filename, "video/mp4")
+
+        await upload_and_finalize(
+            client=client,
+            status_msg=status_msg,
+            reply_to_chat_id=chat_id,
+            reply_to_msg_id=orig_msg_id,
+            local_filepath=local_filepath,
+            filename=filename,
+            format_label=f"{format_label} [{quality_label}]",
+            ext=ext,
+            task_id=task_id,
+        )
+
+    except Exception as e:
+        err_text = (
+            f"❌ **HLS Download / Upload Error**\n\n"
+            f"🔸 **Quality:** `{quality_label}`\n"
+            f"🔸 **Error Type:** `{type(e).__name__}`\n"
+            f"🔸 **Error Details:** `{str(e)}`"
+        )
+        try:
+            await status_msg.edit_text(err_text, disable_web_page_preview=True)
+        except Exception:
+            await client.send_message(chat_id, err_text, disable_web_page_preview=True)
+    finally:
+        ACTIVE_TASKS.discard(task_id)
+        if local_filepath and os.path.exists(local_filepath):
+            os.remove(local_filepath)
 
 
 # ==================== HANDLER 1: LOCAL FILES UPLOADED TO BOT ====================
@@ -428,6 +703,61 @@ async def local_file_handler(client: Client, message: Message):
 
 
 # ==================== HANDLER 2: DIRECT DOWNLOADABLE URLS & HLS (.m3u8) ====================
+async def handle_hls_link_with_quality_menu(status_msg: Message, message: Message, url: str):
+    """
+    Inspects an HLS link. If multiple qualities exist, displays selection buttons.
+    Otherwise downloads immediately.
+    """
+    await status_msg.edit_text("🔍 **Inspecting available video qualities in `.m3u8` stream...**")
+    title, qualities = await loop.run_in_executor(None, extract_hls_formats, url)
+
+    if len(qualities) > 1:
+        session_id = uuid.uuid4().hex[:8]
+        q_map = {}
+        rows = []
+        current_row = []
+
+        for q in qualities:
+            key = str(q["height"])
+            q_map[key] = q
+            current_row.append(
+                InlineKeyboardButton(
+                    f"🎬 {q['label']}",
+                    callback_data=f"hlsq_{session_id}_{key}",
+                )
+            )
+            if len(current_row) == 2:
+                rows.append(current_row)
+                current_row = []
+
+        if current_row:
+            rows.append(current_row)
+
+        rows.append(
+            [InlineKeyboardButton("⚡ Best Available Quality", callback_data=f"hlsq_{session_id}_best")]
+        )
+        rows.append(
+            [InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_{session_id}")]
+        )
+
+        PENDING_HLS[session_id] = {
+            "url": url,
+            "chat_id": message.chat.id,
+            "msg_id": message.id,
+            "qualities": q_map,
+        }
+
+        await status_msg.edit_text(
+            f"🎬 **Multiple Qualities Found!**\n\n"
+            f"📄 **Stream:** `{title}`\n"
+            f"Choose the video quality you want to download and upload:",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+        return True
+
+    return False
+
+
 @app.on_message(filters.text & filters.regex(r"https?://[^\s]+"))
 async def url_upload_handler(client: Client, message: Message):
     url_match = re.search(r"https?://[^\s]+", message.text)
@@ -436,7 +766,6 @@ async def url_upload_handler(client: Client, message: Message):
 
     url = url_match.group(0)
     task_id = f"{message.chat.id}_{message.id}"
-    ACTIVE_TASKS.add(task_id)
     local_filepath = None
     status_msg = None
 
@@ -446,7 +775,6 @@ async def url_upload_handler(client: Client, message: Message):
             quote=True,
         )
     except Exception as e:
-        ACTIVE_TASKS.discard(task_id)
         await message.reply_text(
             f"❌ **Message Error (Failed to initialize status message)**\n"
             f"**Error Type:** `{type(e).__name__}`\n"
@@ -454,13 +782,17 @@ async def url_upload_handler(client: Client, message: Message):
         )
         return
 
-    # ---------------- STAGE 1: DOWNLOAD (HLS .m3u8 OR DIRECT FILE) ----------------
     try:
         if is_hls_url(url):
+            showed_menu = await handle_hls_link_with_quality_menu(status_msg, message, url)
+            if showed_menu:
+                return
+
+            # Single-quality HLS fallback: download directly
+            ACTIVE_TASKS.add(task_id)
             await status_msg.edit_text(
                 "🎬 **HLS Stream (`.m3u8`) detected!**\n\n"
-                "Downloading video segments and merging into **MP4** using `yt-dlp` + `ffmpeg`...\n"
-                "*(This may take a minute depending on video length)*",
+                "Downloading video segments and merging into **MP4**...",
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("❌ Cancel Transfer", callback_data=f"cancel_{task_id}")]]
                 ),
@@ -473,15 +805,9 @@ async def url_upload_handler(client: Client, message: Message):
             if not filename.lower().endswith(".mp4"):
                 filename = f"{os.path.splitext(filename)[0]}.mp4"
             format_label, ext = detect_format_info(filename, "video/mp4")
-            actual_size = os.path.getsize(local_filepath)
-            readable_size = human_readable_size(actual_size)
-
-            if actual_size > 2000 * 1024 * 1024:
-                raise ValueError(
-                    f"Merged video size ({readable_size}) exceeds Telegram's 2 GB limit."
-                )
 
         else:
+            ACTIVE_TASKS.add(task_id)
             timeout = ClientTimeout(total=3600, connect=30)
             headers = {
                 "User-Agent": (
@@ -497,21 +823,20 @@ async def url_upload_handler(client: Client, message: Message):
 
                     content_type = response.headers.get("Content-Type", "")
                     if is_hls_url(str(response.url), content_type):
-                        await status_msg.edit_text(
-                            "🎬 **HLS Stream detected from headers!**\n"
-                            "Switching to `yt-dlp` + `ffmpeg` to download full video...",
-                            reply_markup=InlineKeyboardMarkup(
-                                [[InlineKeyboardButton("❌ Cancel Transfer", callback_data=f"cancel_{task_id}")]]
-                            ),
+                        ACTIVE_TASKS.discard(task_id)
+                        showed_menu = await handle_hls_link_with_quality_menu(
+                            status_msg, message, str(response.url)
                         )
+                        if showed_menu:
+                            return
+
+                        ACTIVE_TASKS.add(task_id)
                         output_template = os.path.join(DOWNLOAD_DIR, f"{task_id}_%(title)s.%(ext)s")
                         local_filepath = await loop.run_in_executor(
                             None, download_hls_with_ytdlp, str(response.url), output_template, task_id
                         )
                         filename = os.path.basename(local_filepath).replace(f"{task_id}_", "", 1)
                         format_label, ext = detect_format_info(filename, "video/mp4")
-                        actual_size = os.path.getsize(local_filepath)
-                        readable_size = human_readable_size(actual_size)
                     else:
                         filename = extract_filename(str(response.url), response.headers)
                         format_label, ext = detect_format_info(filename, content_type)
@@ -544,15 +869,21 @@ async def url_upload_handler(client: Client, message: Message):
                                     filename=filename,
                                 )
 
-                        actual_size = os.path.getsize(local_filepath)
-                        readable_size = human_readable_size(actual_size)
+        await upload_and_finalize(
+            client=client,
+            status_msg=status_msg,
+            reply_to_chat_id=message.chat.id,
+            reply_to_msg_id=message.id,
+            local_filepath=local_filepath,
+            filename=filename,
+            format_label=format_label,
+            ext=ext,
+            task_id=task_id,
+        )
 
     except Exception as e:
-        ACTIVE_TASKS.discard(task_id)
-        if local_filepath and os.path.exists(local_filepath):
-            os.remove(local_filepath)
         err_text = (
-            f"❌ **Download Error**\n\n"
+            f"❌ **Download / Upload Error**\n\n"
             f"🔸 **Error Type:** `{type(e).__name__}`\n"
             f"🔸 **Error Details:** `{str(e)}`\n"
             f"🔗 **Source Link:** {url}"
@@ -564,138 +895,10 @@ async def url_upload_handler(client: Client, message: Message):
                 f"{err_text}\n🔸 **Secondary Message Error:** `{type(msg_err).__name__}: {msg_err}`",
                 disable_web_page_preview=True,
             )
-        return
-
-    # ---------------- STAGE 2: UPLOAD TO TELEGRAM ----------------
-    try:
-        ul_start = time.time()
-        last_edit = {"time": 0.0}
-
-        async def upload_progress(current: int, total: int):
-            await update_progress_ui(
-                status_msg=status_msg,
-                stage="⬆️ Uploading to Telegram",
-                current=current,
-                total=total,
-                start_time=ul_start,
-                last_edit=last_edit,
-                task_id=task_id,
-                filename=filename,
-            )
-
-        initial_caption = (
-            f"📄 **Title:** `{filename}`\n"
-            f"🗂 **Format Type:** `{format_label}`\n"
-            f"📦 **File Size:** `{readable_size}`\n"
-            f"⏳ **Generating Server Direct Download Link...**"
-        )
-
-        sent_msg = None
-        try:
-            if ext in ("jpg", "jpeg", "png", "webp") and actual_size <= 10 * 1024 * 1024:
-                sent_msg = await client.send_photo(
-                    chat_id=message.chat.id,
-                    photo=local_filepath,
-                    caption=initial_caption,
-                    reply_to_message_id=message.id,
-                    progress=upload_progress,
-                )
-            elif ext in ("mp4", "mkv", "mov", "webm"):
-                sent_msg = await client.send_video(
-                    chat_id=message.chat.id,
-                    video=local_filepath,
-                    caption=initial_caption,
-                    file_name=filename,
-                    supports_streaming=True,
-                    reply_to_message_id=message.id,
-                    progress=upload_progress,
-                )
-            elif ext in ("mp3", "m4a", "flac", "wav", "ogg", "aac"):
-                sent_msg = await client.send_audio(
-                    chat_id=message.chat.id,
-                    audio=local_filepath,
-                    caption=initial_caption,
-                    file_name=filename,
-                    reply_to_message_id=message.id,
-                    progress=upload_progress,
-                )
-            else:
-                sent_msg = await client.send_document(
-                    chat_id=message.chat.id,
-                    document=local_filepath,
-                    caption=initial_caption,
-                    file_name=filename,
-                    force_document=True,
-                    reply_to_message_id=message.id,
-                    progress=upload_progress,
-                )
-        except RPCError:
-            sent_msg = await client.send_document(
-                chat_id=message.chat.id,
-                document=local_filepath,
-                caption=initial_caption,
-                file_name=filename,
-                force_document=True,
-                reply_to_message_id=message.id,
-                progress=upload_progress,
-            )
-
-    except Exception as e:
-        err_text = (
-            f"❌ **Upload Error**\n\n"
-            f"🔸 **Error Type:** `{type(e).__name__}`\n"
-            f"🔸 **Error Details:** `{str(e)}`\n"
-            f"📄 **File:** `{filename}`"
-        )
-        try:
-            await status_msg.edit_text(err_text, disable_web_page_preview=True)
-        except Exception as msg_err:
-            await message.reply_text(
-                f"{err_text}\n🔸 **Secondary Message Error:** `{type(msg_err).__name__}: {msg_err}`",
-                disable_web_page_preview=True,
-            )
-        return
     finally:
         ACTIVE_TASKS.discard(task_id)
         if local_filepath and os.path.exists(local_filepath):
             os.remove(local_filepath)
-
-    # ---------------- STAGE 3: ATTACH SERVER DIRECT LINK & TELEGRAM LINK ----------------
-    try:
-        bot_me = await client.get_me()
-        direct_dl_link, tg_file_link = build_server_links(
-            bot_username=bot_me.username,
-            chat_id=sent_msg.chat.id,
-            message_id=sent_msg.id,
-            filename=filename,
-        )
-
-        final_caption = (
-            f"📄 **Title:** `{filename}`\n"
-            f"🗂 **Format Type:** `{format_label}`\n"
-            f"📦 **File Size:** `{readable_size}`\n"
-            f"🌐 **Direct Download Link:** [Download File]({direct_dl_link})\n"
-            f"✈️ **Telegram File Link:** [Get File in Telegram]({tg_file_link})"
-        )
-
-        buttons = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton("🌐 Direct Download Link", url=direct_dl_link),
-                    InlineKeyboardButton("✈️ Telegram File Link", url=tg_file_link),
-                ]
-            ]
-        )
-
-        await sent_msg.edit_caption(final_caption, reply_markup=buttons)
-        await status_msg.delete()
-
-    except Exception as e:
-        await status_msg.edit_text(
-            f"⚠️ **File uploaded, but failed to update final metadata message.**\n"
-            f"🔸 **Error Type:** `{type(e).__name__}`\n"
-            f"🔸 **Error Details:** `{str(e)}`"
-        )
 
 
 # ==================== RENDER WEB SERVER & DIRECT STREAMING ====================
